@@ -1,0 +1,166 @@
+# Sample migration portfolio — drives the tier-assignment scorer.
+# Each application carries the 5 scoring inputs from TRD §10.1.
+# `tier` is computed by scripts/assign_tier.py — do NOT hand-edit; CI fails
+# any PR where the inventory's `tier` field disagrees with the computed value.
+
+applications:
+  # ============================== Tier 0 candidates ==============================
+  - name: payment-processing-gateway
+    domain: payments
+    revenue_impact_1h: A          # Direct revenue loss
+    regulatory_rto: A             # PCI-DSS / RBI mandates < 15 min
+    realtime_user_count: A        # > 10,000 concurrent
+    max_rpo: A                    # Zero data loss
+    migration_strategy: A         # Replatform / Refactor
+    tier: 0
+    migration_pattern: "Replatform to ECS Fargate + Aurora Global DB + DynamoDB GT"
+
+  - name: realtime-fraud-detection-ml
+    domain: risk
+    revenue_impact_1h: A
+    regulatory_rto: A
+    realtime_user_count: A
+    max_rpo: A
+    migration_strategy: A
+    tier: 0
+    migration_pattern: "Replatform ML inference to ECS/Lambda + DynamoDB GT"
+
+  - name: customer-authentication-oauth2
+    domain: identity
+    revenue_impact_1h: A          # Auth down = total blackout
+    regulatory_rto: A
+    realtime_user_count: A
+    max_rpo: B
+    migration_strategy: A
+    tier: 0
+    migration_pattern: "Replatform to ECS Fargate + Aurora Global DB + ElastiCache GDS"
+
+  # ============================== Tier 1 candidates ==============================
+  - name: mobile-banking-api-backend
+    domain: digital
+    revenue_impact_1h: B
+    regulatory_rto: B
+    realtime_user_count: A
+    max_rpo: B
+    migration_strategy: B
+    tier: 1
+    migration_pattern: "Replatform to ECS Fargate + Aurora Global DB + ElastiCache"
+
+  - name: core-banking-finacle
+    domain: core-banking
+    revenue_impact_1h: A
+    regulatory_rto: B
+    realtime_user_count: B
+    max_rpo: B
+    migration_strategy: C
+    tier: 1
+    migration_pattern: "Rehost to EC2 ASG + Aurora PostgreSQL Global DB"
+
+  - name: trade-finance-operations
+    domain: treasury
+    revenue_impact_1h: B
+    regulatory_rto: B
+    realtime_user_count: B
+    max_rpo: B
+    migration_strategy: B
+    tier: 1
+    migration_pattern: "Rehost to EC2 ASG + RDS SQL Server + AWS DRS"
+
+  - name: loan-origination-system
+    domain: lending
+    revenue_impact_1h: B
+    regulatory_rto: B
+    realtime_user_count: B
+    max_rpo: B
+    migration_strategy: C
+    tier: 1
+    migration_pattern: "Rehost to EC2 ASG + RDS Aurora with Global DB"
+
+  - name: ehr-clinical-documentation
+    domain: healthcare
+    revenue_impact_1h: B
+    regulatory_rto: B
+    realtime_user_count: B
+    max_rpo: B
+    migration_strategy: C
+    tier: 1
+    migration_pattern: "Rehost to EC2 + RDS Aurora with Global DB"
+
+  - name: passenger-services-checkin
+    domain: airline
+    revenue_impact_1h: B
+    regulatory_rto: B
+    realtime_user_count: B
+    max_rpo: B
+    migration_strategy: C
+    tier: 1
+    migration_pattern: "Rehost to EC2 ASG + Aurora Global DB"
+
+  # ============================== Tier 2 candidates ==============================
+  - name: risk-analytics-basel-ifrs9
+    domain: compliance
+    revenue_impact_1h: C
+    regulatory_rto: B
+    realtime_user_count: C
+    max_rpo: C
+    migration_strategy: C
+    tier: 2
+    migration_pattern: "Rehost to EC2 ASG + RDS SQL Server"
+
+  - name: regulatory-reporting-rbi-returns
+    domain: compliance
+    revenue_impact_1h: C
+    regulatory_rto: B
+    realtime_user_count: C
+    max_rpo: C
+    migration_strategy: C
+    tier: 2
+    migration_pattern: "Rehost to EC2 ASG + RDS SQL Server"
+
+  - name: hr-payroll-system
+    domain: internal
+    revenue_impact_1h: C
+    regulatory_rto: C
+    realtime_user_count: C
+    max_rpo: C
+    migration_strategy: C
+    tier: 2
+    migration_pattern: "Rehost to EC2 + RDS PostgreSQL"
+
+  - name: itsm-ticketing
+    domain: operations
+    revenue_impact_1h: C
+    regulatory_rto: C
+    realtime_user_count: C
+    max_rpo: C
+    migration_strategy: C
+    tier: 2
+    migration_pattern: "Rehost to EC2 + RDS"
+
+  # ============================== Tier 3 — OUTSIDE the questionnaire ==============================
+  # The 5-question framework's minimum total is 5 (all C answers = Tier 2).
+  # Tier 3 is for workloads that don't warrant the 5-question assessment at
+  # all: dev environments, internal tools with no SLA. Set `tier_override: 3`
+  # to skip the scorer.
+
+  - name: document-management-contracts
+    domain: operations
+    revenue_impact_1h: C
+    regulatory_rto: C
+    realtime_user_count: C
+    max_rpo: C
+    migration_strategy: C
+    tier_override: 3
+    tier: 3
+    migration_pattern: "Rehost to EC2 + S3 + RDS (backup/restore only)"
+
+  - name: developer-cicd-platform
+    domain: it
+    revenue_impact_1h: C
+    regulatory_rto: C
+    realtime_user_count: C
+    max_rpo: C
+    migration_strategy: C
+    tier_override: 3
+    tier: 3
+    migration_pattern: "Rehost to EC2 (backup/restore only)"

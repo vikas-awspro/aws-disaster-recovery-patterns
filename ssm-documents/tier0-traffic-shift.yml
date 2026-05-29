@@ -1,0 +1,135 @@
+schemaVersion: '0.3'
+description: |
+  Tier 0 — Active/Active traffic shift.
+
+  Invoked automatically by EventBridge / CloudWatch alarms when Global
+  Accelerator detects a regional degradation. Updates ARC routing controls
+  to send 100% of traffic to the healthy region. ARC safety rules ensure no
+  dual-blackout. Records FailoverDuration metric.
+
+  Most of the time, Tier 0 needs no human intervention — this document is
+  invoked by the dr-arc-traffic-shift Lambda which the alarm fires.
+
+assumeRole: '{{ AutomationAssumeRole }}'
+parameters:
+  AutomationAssumeRole:
+    type: AWS::IAM::Role::Arn
+    description: SSM Automation execution role
+  ClusterArn:
+    type: String
+    description: ARC cluster ARN
+  PrimaryRoutingControlArn:
+    type: String
+    description: ARC routing control for the failing region
+  SecondaryRoutingControlArn:
+    type: String
+    description: ARC routing control for the healthy region
+  AppName:
+    type: String
+    description: Application name (for metrics + alerts)
+  AlertsSnsArn:
+    type: String
+
+mainSteps:
+  - name: RecordStartTime
+    action: aws:executeScript
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      Script: |
+        import time
+        def handler(events, ctx):
+            return {"start": time.time()}
+    outputs:
+      - Name: start_time
+        Selector: $.Payload.start
+        Type: Float
+
+  - name: ShiftRoutingControls
+    action: aws:executeAwsApi
+    inputs:
+      Service: route53-recovery-cluster
+      Api: UpdateRoutingControlStates
+      UpdateRoutingControlStateEntries:
+        - RoutingControlArn: '{{ PrimaryRoutingControlArn }}'
+          RoutingControlState: 'Off'
+        - RoutingControlArn: '{{ SecondaryRoutingControlArn }}'
+          RoutingControlState: 'On'
+    isCritical: true
+    onFailure: 'step:NotifyFailure'
+
+  - name: WaitForTrafficShift
+    action: aws:sleep
+    inputs:
+      Duration: PT15S
+
+  - name: VerifyShift
+    action: aws:executeAwsApi
+    inputs:
+      Service: route53-recovery-cluster
+      Api: GetRoutingControlState
+      RoutingControlArn: '{{ SecondaryRoutingControlArn }}'
+    outputs:
+      - Name: secondary_state
+        Selector: $.RoutingControlState
+        Type: String
+
+  - name: AssertSecondaryOn
+    action: aws:branch
+    inputs:
+      Choices:
+        - NextStep: PublishDuration
+          Variable: '{{ VerifyShift.secondary_state }}'
+          StringEquals: 'On'
+      Default: NotifyFailure
+
+  - name: PublishDuration
+    action: aws:executeScript
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      InputPayload:
+        start: '{{ RecordStartTime.start_time }}'
+        app:   '{{ AppName }}'
+      Script: |
+        import boto3, time
+        def handler(events, ctx):
+            elapsed = time.time() - float(events["start"])
+            cw = boto3.client("cloudwatch")
+            cw.put_metric_data(
+                Namespace="DR",
+                MetricData=[{
+                    "MetricName": "FailoverDuration",
+                    "Value": elapsed,
+                    "Unit": "Seconds",
+                    "Dimensions": [
+                        {"Name": "Tier", "Value": "0"},
+                        {"Name": "App", "Value": events["app"]},
+                    ],
+                }],
+            )
+            return {"elapsed_seconds": elapsed}
+
+  - name: NotifyComplete
+    action: aws:executeAwsApi
+    inputs:
+      Service: sns
+      Api: Publish
+      TopicArn: '{{ AlertsSnsArn }}'
+      Subject: '[DR Tier 0] Traffic shift complete — {{ AppName }}'
+      Message: |
+        ARC routing controls updated. Traffic now flowing to healthy region.
+        See CloudWatch metric DR/FailoverDuration for elapsed time.
+
+  - name: NotifyFailure
+    action: aws:executeAwsApi
+    inputs:
+      Service: sns
+      Api: Publish
+      TopicArn: '{{ AlertsSnsArn }}'
+      Subject: '[DR Tier 0] TRAFFIC SHIFT FAILED — {{ AppName }} — MANUAL ACTION REQUIRED'
+      Message: |
+        ARC routing control update did not take effect within 15 s.
+        Page the on-call DR Incident Commander immediately.
+        Runbook: docs/runbook.md §3.
+    isEnd: true

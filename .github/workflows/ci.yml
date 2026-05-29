@@ -1,0 +1,88 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  portfolio-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install pyyaml
+      - name: assign_tier — validate sample portfolio
+        run: python3 scripts/assign_tier.py validate-portfolio portfolio/sample-portfolio.yaml
+
+  regenerate-drill-report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install pyyaml
+      - run: python3 scripts/generate_drill_report.py
+      - name: assert no drift on PRs
+        if: github.event_name == 'pull_request'
+        run: |
+          if ! git diff --quiet docs/drill-report.md; then
+              echo "::error::docs/drill-report.md is out of sync with drills/drill-results.yaml."
+              echo "Run 'python3 scripts/generate_drill_report.py' locally and commit the result."
+              git diff docs/drill-report.md
+              exit 1
+          fi
+
+  python-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: |
+          for f in scripts/*.py; do
+            python3 -m py_compile "$f"
+          done
+
+  terraform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform/environments/primary
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_version: 1.6.6 }
+      - run: terraform fmt -check -recursive ../..
+      - run: terraform init -backend=false
+      - run: terraform validate
+
+      - name: tflint
+        uses: terraform-linters/setup-tflint@v4
+      - run: tflint --recursive --chdir=../..
+
+      - name: tfsec
+        uses: aquasecurity/tfsec-pr-commenter-action@v1.3.1
+        if: github.event_name == 'pull_request'
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          working_directory: terraform
+          tfsec_args: --minimum-severity HIGH
+
+  ssm-document-syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install pyyaml
+      - name: parse all SSM YAML documents
+        run: |
+          for f in ssm-documents/*.yml; do
+            echo "== $f =="
+            python3 -c "import yaml,sys; yaml.safe_load(open('$f')); print('  OK')"
+          done

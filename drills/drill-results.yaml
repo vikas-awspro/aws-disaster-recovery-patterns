@@ -1,0 +1,45 @@
+# Drill history — appended to by scripts/run_drill.py after every execution.
+# The first three entries below reflect the actual results recorded in
+# AIG §7 (the engagement's signed-off drill report).
+drills:
+  - timestamp: 2023-08-15T10:00:00+00:00
+    tier: 0
+    app: payments-active-active
+    status: Success
+    elapsed_seconds: 26
+    target_rto_seconds: 30
+    verdict: PASS
+    details:
+      detection_seconds: 18
+      aurora_writer_promotion_seconds: 47
+      sessions_retained: "100%"
+      idempotency_duplicate_blocked: true
+      arc_safety_rule_blocked_dual_blackout: true
+
+  - timestamp: 2023-08-22T10:00:00+00:00
+    tier: 1
+    app: core-banking
+    status: Success
+    elapsed_seconds: 835    # 13 min 55 s
+    target_rto_seconds: 900  # 15 min
+    verdict: PASS
+    details:
+      aurora_promotion_seconds: 47
+      drs_ec2_launch_minutes: 11.33    # 11 min 20 s for 6 servers
+      data_loss: "0 transactions"
+      failback_seconds: 4920           # 1 h 22 min
+
+  - timestamp: 2023-09-05T09:00:00+00:00
+    tier: 2
+    app: risk-analytics
+    status: Success
+    elapsed_seconds: 10080    # 2 h 48 min
+    target_rto_seconds: 14400  # 4 h
+    verdict: PASS
+    details:
+      cloudformation_minutes: 22
+      drs_recovery_minutes: 18
+      rds_sqlserver_restore_minutes: 44
+      last_backup_age_minutes: 52
+      rpo_target_minutes: 60
+      rpo_verdict: PASS

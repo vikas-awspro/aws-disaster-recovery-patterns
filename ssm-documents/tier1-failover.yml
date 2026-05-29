@@ -1,0 +1,212 @@
+schemaVersion: '0.3'
+description: |
+  Tier 1 — Warm Standby failover.
+
+  Triggered by the Route 53 health check CloudWatch alarm → Lambda →
+  StartAutomationExecution. Executes the 7-step failover from AIG §3.3:
+    1. Promote Aurora Global DB writer to DR region
+    2. Update DB endpoint in SSM Parameter Store
+    3. Launch DRS recovery instances
+    4. Scale ECS services from warm (4 tasks) to full (8 tasks)
+    5. Wait for app health
+    6. Record FailoverDuration metric
+    7. Notify
+
+  Target RTO: ≤ 15 minutes.
+
+assumeRole: '{{ AutomationAssumeRole }}'
+parameters:
+  AutomationAssumeRole:
+    type: AWS::IAM::Role::Arn
+  AppName:
+    type: String
+    description: Application name (used in SSM param paths and metric dims)
+  GlobalClusterId:
+    type: String
+    description: Aurora Global Cluster identifier
+  DrClusterArn:
+    type: String
+    description: ARN of the DR-region Aurora cluster (becomes writer post-promote)
+  DrRegion:
+    type: String
+    description: DR region (e.g. ap-southeast-1)
+  EcsCluster:
+    type: String
+    description: ECS cluster name in DR region
+  EcsServices:
+    type: StringList
+    description: ECS services to scale from warm to full
+  DesiredCountFull:
+    type: String
+    default: '8'
+  DrsSourceServerIds:
+    type: StringList
+    description: AWS DRS source server IDs to recover
+  AlertsSnsArn:
+    type: String
+
+mainSteps:
+  - name: RecordStartTime
+    action: aws:executeScript
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      Script: |
+        import time
+        def handler(events, ctx):
+            return {"start": time.time()}
+    outputs:
+      - Name: start
+        Selector: $.Payload.start
+        Type: Float
+
+  - name: PromoteAuroraWriter
+    action: aws:executeAwsApi
+    inputs:
+      Service: rds
+      Api: FailoverGlobalCluster
+      GlobalClusterIdentifier: '{{ GlobalClusterId }}'
+      TargetDbClusterIdentifier: '{{ DrClusterArn }}'
+    isCritical: true
+    onFailure: 'step:NotifyFailure'
+
+  - name: WaitForDrClusterAvailable
+    action: aws:waitForAwsResourceProperty
+    timeoutSeconds: 300
+    inputs:
+      Service: rds
+      Api: DescribeDBClusters
+      DBClusterIdentifier: '{{ DrClusterArn }}'
+      PropertySelector: '$.DBClusters[0].Status'
+      DesiredValues:
+        - available
+
+  - name: UpdateDbEndpointParameter
+    action: aws:executeScript
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      InputPayload:
+        app:        '{{ AppName }}'
+        cluster_id: '{{ DrClusterArn }}'
+        region:     '{{ DrRegion }}'
+      Script: |
+        import boto3
+        def handler(events, ctx):
+            rds = boto3.client("rds", region_name=events["region"])
+            arn = events["cluster_id"]
+            cluster_id = arn.split(":")[-1]
+            cluster = rds.describe_db_clusters(DBClusterIdentifier=cluster_id)["DBClusters"][0]
+            endpoint = cluster["Endpoint"]
+            ssm = boto3.client("ssm", region_name=events["region"])
+            ssm.put_parameter(
+                Name=f"/{events['app']}/prod/db-endpoint",
+                Value=endpoint, Type="String", Overwrite=True,
+            )
+            return {"endpoint": endpoint}
+
+  - name: LaunchDrsRecovery
+    action: aws:executeAwsApi
+    inputs:
+      Service: drs
+      Api: StartRecovery
+      SourceServers:
+        - SourceServerID: '{{ DrsSourceServerIds }}'
+
+  - name: WaitForDrsRecoveryInstances
+    action: aws:sleep
+    inputs:
+      Duration: PT8M    # Empirically observed 8–11 min in drill
+
+  - name: ScaleEcsServices
+    action: aws:executeScript
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      InputPayload:
+        cluster:  '{{ EcsCluster }}'
+        services: '{{ EcsServices }}'
+        desired:  '{{ DesiredCountFull }}'
+        region:   '{{ DrRegion }}'
+      Script: |
+        import boto3
+        def handler(events, ctx):
+            ecs = boto3.client("ecs", region_name=events["region"])
+            updated = []
+            for svc in events["services"]:
+                ecs.update_service(
+                    cluster=events["cluster"], service=svc,
+                    desiredCount=int(events["desired"]),
+                )
+                updated.append(svc)
+            return {"updated": updated}
+
+  - name: WaitForAppHealth
+    action: aws:executeScript
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      InputPayload:
+        app:    '{{ AppName }}'
+        region: '{{ DrRegion }}'
+      Script: |
+        import boto3, time, urllib.request, urllib.error
+        def handler(events, ctx):
+            ssm = boto3.client("ssm", region_name=events["region"])
+            endpoint = ssm.get_parameter(
+                Name=f"/{events['app']}/prod/alb-dns"
+            )["Parameter"]["Value"]
+            url = f"https://{endpoint}/health"
+            for attempt in range(20):   # 10-minute budget at 30s
+                try:
+                    with urllib.request.urlopen(url, timeout=5) as r:
+                        if r.status == 200:
+                            return {"healthy_at_attempt": attempt}
+                except urllib.error.URLError:
+                    pass
+                time.sleep(30)
+            raise RuntimeError(f"App did not return 200 at {url} within 10 minutes")
+
+  - name: PublishDuration
+    action: aws:executeScript
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      InputPayload:
+        start: '{{ RecordStartTime.start }}'
+        app:   '{{ AppName }}'
+      Script: |
+        import boto3, time
+        def handler(events, ctx):
+            elapsed = time.time() - float(events["start"])
+            boto3.client("cloudwatch").put_metric_data(
+                Namespace="DR",
+                MetricData=[{
+                    "MetricName": "FailoverDuration",
+                    "Value": elapsed, "Unit": "Seconds",
+                    "Dimensions": [
+                        {"Name": "Tier", "Value": "1"},
+                        {"Name": "App", "Value": events["app"]},
+                    ],
+                }],
+            )
+            return {"elapsed_seconds": elapsed}
+
+  - name: NotifyComplete
+    action: aws:executeAwsApi
+    inputs:
+      Service: sns
+      Api: Publish
+      TopicArn: '{{ AlertsSnsArn }}'
+      Subject: '[DR Tier 1] Failover complete — {{ AppName }}'
+      Message: 'Tier 1 failover succeeded. App is healthy in DR region. Check CloudWatch for elapsed time vs 15-min RTO.'
+
+  - name: NotifyFailure
+    action: aws:executeAwsApi
+    inputs:
+      Service: sns
+      Api: Publish
+      TopicArn: '{{ AlertsSnsArn }}'
+      Subject: '[DR Tier 1] FAILOVER FAILED — {{ AppName }} — MANUAL EXECUTION REQUIRED'
+      Message: 'Tier 1 automated failover did not complete. Switch to runbooks/tier1-runbook.md and execute manually.'
+    isEnd: true

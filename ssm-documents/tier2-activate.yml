@@ -1,0 +1,232 @@
+schemaVersion: '0.3'
+description: |
+  Tier 2 — Pilot Light activation.
+
+  Manually triggered by the on-call DR engineer (AIG §4.3). Executes the
+  8-step activation:
+    1. Deploy CloudFormation app stack
+    2. Launch DRS recovery instances
+    3. Restore RDS from the latest backup in the DR vault
+    4. Update SSM Parameter Store with new RDS endpoint
+    5. Smoke-test app + DB
+    6. Update Route 53 weighted record (primary → DR)
+    7. Record ActivationDuration metric
+    8. Notify
+
+  Target RTO: ≤ 4 hours. Expected actual: ~2.5–3.5 h (drill measured 2h 48m).
+
+assumeRole: '{{ AutomationAssumeRole }}'
+parameters:
+  AutomationAssumeRole:
+    type: AWS::IAM::Role::Arn
+  AppName:
+    type: String
+  CfTemplateUrl:
+    type: String
+    description: S3 URL of the CFN template that defines the DR app infra
+  DrRegion:
+    type: String
+  DrVaultName:
+    type: String
+    description: AWS Backup vault in DR region
+  DbResourceType:
+    type: String
+    default: 'rds-instance'
+  DrsSourceServerIds:
+    type: StringList
+  HostedZoneId:
+    type: String
+  AppDnsName:
+    type: String
+  AlertsSnsArn:
+    type: String
+
+mainSteps:
+  - name: RecordStartTime
+    action: aws:executeScript
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      Script: |
+        import time
+        def handler(events, ctx):
+            return {"start": time.time()}
+    outputs:
+      - Name: start
+        Selector: $.Payload.start
+        Type: Float
+
+  - name: DeployAppStack
+    action: aws:executeAwsApi
+    inputs:
+      Service: cloudformation
+      Api: CreateStack
+      StackName: 'dr-tier2-{{ AppName }}'
+      TemplateURL: '{{ CfTemplateUrl }}'
+      Capabilities: ['CAPABILITY_NAMED_IAM']
+      Parameters:
+        - ParameterKey: Environment
+          ParameterValue: 'dr'
+        - ParameterKey: AppName
+          ParameterValue: '{{ AppName }}'
+
+  - name: WaitForStackComplete
+    action: aws:waitForAwsResourceProperty
+    timeoutSeconds: 1800
+    inputs:
+      Service: cloudformation
+      Api: DescribeStacks
+      StackName: 'dr-tier2-{{ AppName }}'
+      PropertySelector: '$.Stacks[0].StackStatus'
+      DesiredValues: ['CREATE_COMPLETE']
+
+  - name: LaunchDrsRecovery
+    action: aws:executeAwsApi
+    inputs:
+      Service: drs
+      Api: StartRecovery
+      SourceServers:
+        - SourceServerID: '{{ DrsSourceServerIds }}'
+
+  - name: FindLatestBackup
+    action: aws:executeScript
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      InputPayload:
+        vault:  '{{ DrVaultName }}'
+        app:    '{{ AppName }}'
+        region: '{{ DrRegion }}'
+      Script: |
+        import boto3
+        def handler(events, ctx):
+            bk = boto3.client("backup", region_name=events["region"])
+            points = bk.list_recovery_points_by_backup_vault(
+                BackupVaultName=events["vault"],
+                ByResourceType="RDS",
+            )["RecoveryPoints"]
+            latest = max(points, key=lambda p: p["CreationDate"])
+            return {"arn": latest["RecoveryPointArn"]}
+    outputs:
+      - Name: recovery_point_arn
+        Selector: $.Payload.arn
+        Type: String
+
+  - name: StartRestoreJob
+    action: aws:executeAwsApi
+    inputs:
+      Service: backup
+      Api: StartRestoreJob
+      RecoveryPointArn: '{{ FindLatestBackup.recovery_point_arn }}'
+      IamRoleArn: '{{ AutomationAssumeRole }}'
+      ResourceType: 'RDS'
+
+  - name: WaitForRestore
+    action: aws:sleep
+    inputs:
+      Duration: PT45M   # Drill: SQL Server restore took 44 min
+
+  - name: UpdateAppConfig
+    action: aws:executeScript
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      InputPayload:
+        app:    '{{ AppName }}'
+        region: '{{ DrRegion }}'
+      Script: |
+        import boto3
+        def handler(events, ctx):
+            rds = boto3.client("rds", region_name=events["region"])
+            instances = rds.describe_db_instances()["DBInstances"]
+            # Find the most recently created instance for this app.
+            ours = [i for i in instances if events["app"] in i["DBInstanceIdentifier"]]
+            if not ours:
+                raise RuntimeError(f"No restored RDS instance found for {events['app']}")
+            target = max(ours, key=lambda i: i["InstanceCreateTime"])
+            endpoint = target["Endpoint"]["Address"]
+            ssm = boto3.client("ssm", region_name=events["region"])
+            ssm.put_parameter(
+                Name=f"/{events['app']}/prod/db-endpoint",
+                Value=endpoint, Type="String", Overwrite=True,
+            )
+            return {"endpoint": endpoint}
+
+  - name: SmokeTest
+    action: aws:executeScript
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      InputPayload:
+        app:    '{{ AppName }}'
+        region: '{{ DrRegion }}'
+      Script: |
+        import boto3, urllib.request, time
+        def handler(events, ctx):
+            ssm = boto3.client("ssm", region_name=events["region"])
+            alb = ssm.get_parameter(Name=f"/{events['app']}/prod/alb-dns")["Parameter"]["Value"]
+            for attempt in range(20):
+                try:
+                    with urllib.request.urlopen(f"https://{alb}/health", timeout=5) as r:
+                        if r.status == 200:
+                            return {"healthy_at_attempt": attempt}
+                except Exception:
+                    pass
+                time.sleep(30)
+            raise RuntimeError("Smoke test failed")
+
+  - name: UpdateRoute53Weight
+    action: aws:executeAwsApi
+    inputs:
+      Service: route53
+      Api: ChangeResourceRecordSets
+      HostedZoneId: '{{ HostedZoneId }}'
+      ChangeBatch:
+        Changes:
+          - Action: 'UPSERT'
+            ResourceRecordSet:
+              Name: '{{ AppDnsName }}'
+              Type: 'A'
+              SetIdentifier: 'dr-activated'
+              Weight: 100
+              AliasTarget:
+                DNSName: '{{ AppName }}-dr.elb.amazonaws.com'
+                HostedZoneId: 'Z32O12XQLNTSW2'
+                EvaluateTargetHealth: true
+
+  - name: PublishDuration
+    action: aws:executeScript
+    inputs:
+      Runtime: python3.11
+      Handler: handler
+      InputPayload:
+        start: '{{ RecordStartTime.start }}'
+        app:   '{{ AppName }}'
+      Script: |
+        import boto3, time
+        def handler(events, ctx):
+            elapsed = time.time() - float(events["start"])
+            boto3.client("cloudwatch").put_metric_data(
+                Namespace="DR",
+                MetricData=[{
+                    "MetricName": "ActivationDuration",
+                    "Value": elapsed, "Unit": "Seconds",
+                    "Dimensions": [
+                        {"Name": "Tier", "Value": "2"},
+                        {"Name": "App", "Value": events["app"]},
+                    ],
+                }],
+            )
+            return {"elapsed_seconds": elapsed, "elapsed_hours": elapsed / 3600}
+
+  - name: NotifyComplete
+    action: aws:executeAwsApi
+    inputs:
+      Service: sns
+      Api: Publish
+      TopicArn: '{{ AlertsSnsArn }}'
+      Subject: '[DR Tier 2] Activation complete — {{ AppName }}'
+      Message: |
+        Tier 2 activation finished. App now serving from DR region.
+        Verify elapsed time vs 4-hour RTO on CloudWatch.
+        Follow-up: schedule failback once primary region is healthy.

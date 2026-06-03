@@ -1,4 +1,4 @@
-# AWS Disaster Recovery Patterns — Tier 0 / 1 / 2
+# AWS Disaster Recovery Patterns — Active/Active, Warm Standby & Pilot Light
 
 **Reusable AWS DR architecture for any application workload — three tiered patterns (Multi-Site Active/Active, Warm Standby, Pilot Light) plus the 5-question assessment framework that assigns the right tier to any app during a migration programme. Drill-validated: Tier 0 traffic shift in 26 seconds, Tier 1 failover in 13 min 55 s, Tier 2 activation in 2 h 48 min — all inside their RTO budgets.**
 
